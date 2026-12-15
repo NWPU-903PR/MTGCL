@@ -76,3 +76,42 @@ establish a change in predictive accuracy.
 Run `python -m unittest -v test_sgcl` for node identities, invalid masks,
 and loss and gradient comparisons against a dense reference. The tests
 also exercise checkpointing on PyTorch 1.7.1 with PyG 1.7.2.
+
+## CPDB pan-cancer benchmark
+
+This implementation normalizes each sampled graph once and shares the
+cross-view similarity matrix across both contrastive directions. No edges
+or candidate nodes are subsampled by these optimizations.
+
+For the corrected model with the first five folds and the benchmark memory
+setting, use the original CLI after extracting trusted data.
+
+```bash
+python main.py -cancer CPDB -model MTGCL -num 1 -cv 5 -e 1900 -sd 12345 --block-size 16384
+```
+
+The benchmark used the first stored repeat only, seed 12345 once per arm,
+the same five splits in order, Adam at 0.001, and 1900 updates per fold.
+A common driver read the bundled numeric arrays, called the model and
+evaluated held-out nodes after the final update. The original arm used
+`model_SGL.py` at `8e7aedac`. The engineering control used this branch with
+the old negative indices injected via the groups argument. The corrected
+arm used the default training groups. CPU and CUDA RNG digests matched
+between arms at the first step and every ten steps. Floating-point reduction
+order and CUDA scatter operations can still change training trajectories.
+
+| Implementation | Mean AUROC | Mean trapezoidal AUPR | Step (ms) | Peak allocated (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 0.908521 | 0.832397 | 157.52 | 6341 |
+| Optimized, legacy indices | 0.908282 | 0.831719 | 84.74 | 3224 |
+| Optimized, corrected indices | 0.907959 | 0.831857 | 81.82 | 3224 |
+
+The three training runs used separate RTX 3090 GPUs with PyTorch 2.2.0,
+CUDA 12.1, PyG 2.5.3 and scikit-learn 1.7.2. To control for differences in
+thermal throttling, step time and memory were measured separately on a
+single RTX 3090 using fold 1 and all six execution orders. Each run used
+five warm-up and twenty timed training steps including backward and Adam.
+Times are medians of run medians. Memory is the maximum PyTorch allocation.
+The 16384-row setting fits the entire CPDB matrix. Smaller blocks trade
+speed for memory. One five-fold run cannot establish equivalence or a
+predictive improvement. These numbers describe this benchmark only.

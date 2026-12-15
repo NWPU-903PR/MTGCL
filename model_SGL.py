@@ -1,4 +1,5 @@
 from functools import partial
+from torch_geometric.nn.conv.gcn_conv import gcn_norm
 from inspect import signature
 from torch.utils.checkpoint import checkpoint
 from torch.nn.parameter import Parameter
@@ -30,6 +31,27 @@ def _partition(rows, bank, tau, block_size):
         checkpoint(partial(_exp_sum, tau=tau), block, bank, preserve_rng_state=False, **_CHECKPOINT_ARGS)
         for block in rows.split(block_size)
     ])
+
+
+def _cross_sums(rows, bank, tau):
+    scores = (rows.mm(bank.t()) / tau).exp()
+    return scores.sum(1), scores.sum(0)
+
+
+def _cross_partition(a, b, tau, size):
+    # The reverse direction uses the same matrix transposed.
+    if len(a) <= size:
+        return _cross_sums(a, b, tau)
+    rows, columns = [], []
+    for block in a.split(size):
+        if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+            r, c = checkpoint(partial(_cross_sums, tau=tau), block, b,
+                              preserve_rng_state=False, **_CHECKPOINT_ARGS)
+        else:
+            r, c = _cross_sums(block, b, tau)
+        rows.append(r)
+        columns.append(c)
+    return torch.cat(rows), torch.stack(columns).sum(0)
 
 
 class SGL(torch.nn.Module):
@@ -74,9 +96,9 @@ class SGL(torch.nn.Module):
 
         elif self.model == 'MTGCL':
             self.add_self_loops = False
-            self.conv1 = GCNConv(input_dim, hidden_dim, add_self_loops=self.add_self_loops)
-            self.conv2 = GCNConv(2*hidden_dim, output_dim, add_self_loops=self.add_self_loops)
-            self.conv3 = GCNConv(output_dim, 1, add_self_loops=self.add_self_loops)
+            self.conv1 = GCNConv(input_dim, hidden_dim, add_self_loops=False, normalize=False)
+            self.conv2 = GCNConv(2*hidden_dim, output_dim, add_self_loops=False, normalize=False)
+            self.conv3 = GCNConv(output_dim, 1, add_self_loops=False, normalize=False)
 
             self.fc = torch.nn.Linear(input_dim, hidden_dim)
             self.fc1 = torch.nn.Linear(2 * hidden_dim, output_dim)
@@ -129,8 +151,9 @@ class SGL(torch.nn.Module):
         if groups is None:
             groups = self.prepare_groups(train_mask, p_train, z1.size(0), z1.device)
         z1, z2 = F.normalize(z1), F.normalize(z2)
-        l1 = self._direction(z1, z2, groups)
-        l2 = self._direction(z2, z1, groups)
+        cross12, cross21 = _cross_partition(z1, z2, self.tau, getattr(self, 'block_size', 1024))
+        l1 = self._direction(z1, z2, groups, cross12)
+        l2 = self._direction(z2, z1, groups, cross21)
         return ((l1 + l2) * 0.5).mean()
 
     def _encode(self, data, p_edge, p_features, predict=False):
@@ -142,13 +165,19 @@ class SGL(torch.nn.Module):
 
         x = F.dropout(data.x[:, :], p=p_features, training=self.training)
 
+        # Reuse normalization only within this sampled graph. Older serialized
+        # modules have normalize=True and still normalize inside each layer.
+        weight = None
+        if not self.conv1.normalize:
+            edge_index, weight = gcn_norm(edge_index, num_nodes=x.size(0),
+                                          add_self_loops=False, dtype=x.dtype)
         x1 = torch.relu(self.fc(x))
-        x2 = torch.relu(self.conv1(x, edge_index))
+        x2 = torch.relu(self.conv1(x, edge_index, weight))
         x3 = torch.cat((x1, x2), 1)
         x4 = F.dropout(x3, p=p_features, training=self.training)
 
         x5 = torch.relu(self.fc1(x4))
-        x6 = torch.relu(self.conv2(x4, edge_index))
+        x6 = torch.relu(self.conv2(x4, edge_index, weight))
         x7 = x5 + x6
         x8 = F.dropout(x7, p=p_features, training=self.training)
 
@@ -156,7 +185,7 @@ class SGL(torch.nn.Module):
         if not predict:
             return x7
         x9 = self.fc2(x8)
-        x10 = self.conv3(x8, edge_index)
+        x10 = self.conv3(x8, edge_index, weight)
         pre = x9 + x10
 
         return pre, x7
@@ -223,12 +252,13 @@ class SGL(torch.nn.Module):
             raise ValueError("Positive training nodes must belong to the training mask")
         return tuple(torch.where(mask)[0] for mask in (pos, train & ~pos, ~train))
 
-    def _direction(self, anchor, other, groups):
+    def _direction(self, anchor, other, groups, cross=None):
         # Old whole-model checkpoints do not have block_size.
         size = getattr(self, 'block_size', 1024)
         same = (anchor * anchor).sum(1) / self.tau
-        denom = (_partition(anchor, anchor, self.tau, size)
-                 + _partition(anchor, other, self.tau, size) - same.exp())
+        if cross is None:
+            cross = _partition(anchor, other, self.tau, size)
+        denom = _partition(anchor, anchor, self.tau, size) + cross - same.exp()
         losses = []
         for idx in groups[:2]:
             if idx.numel():

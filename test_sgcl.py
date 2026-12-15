@@ -1,10 +1,11 @@
 """Compare optimized SGCL against small dense reference calculations."""
 import unittest
+from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
 
-from model_SGL import SGL
+from model_SGL import SGL, _cross_partition
 
 
 def dense(a, b, train, pos, tau):
@@ -24,6 +25,31 @@ def dense(a, b, train, pos, tau):
 
 
 class ContrastiveTest(unittest.TestCase):
+    def test_shared_cross_partition(self):
+        for size in (4, 12):
+            a, b = [torch.randn(11, 5, dtype=torch.double, requires_grad=True)
+                    for _ in range(2)]
+            x, y = _cross_partition(a, b, 0.7, size)
+            ref = (a.mm(b.t()) / 0.7).exp().sum(1) + (b.mm(a.t()) / 0.7).exp().sum(1)
+            self.assertTrue(torch.allclose(x + y, ref))
+            ((x + y) ** 2).sum().backward()
+            for t, g in zip((a, b), torch.autograd.grad(ref.square().sum(), (a, b))):
+                self.assertTrue(torch.allclose(t.grad, g))
+
+    def test_normalization_per_view(self):
+        torch.manual_seed(123)
+        model = SGL(None, 'MTGCL', 3, 5, 4).eval()
+        layers = (model.conv1, model.conv2, model.conv3)
+        x = torch.randn(5, 3)
+        for edges in ([[0, 1, 1, 2], [1, 0, 2, 1]], [[2, 4], [4, 2]]):
+            data = SimpleNamespace(x=x, edge_list=torch.tensor(edges))
+            for layer in layers:
+                layer.normalize = True
+            expected = model(data)
+            for layer in layers:
+                layer.normalize = False
+            self.assertTrue(torch.allclose(model(data), expected, atol=1e-6))
+
     def test_node_ids(self):
         train = torch.tensor([0, 1, 1, 1, 0, 1, 1, 0])
         pos = torch.tensor([0, 1, 0, 0, 0, 1, 0, 0])
