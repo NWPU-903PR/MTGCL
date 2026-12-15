@@ -45,3 +45,34 @@ The value of “mtf_type” can be ['Silent', 'Missense', 'LOF', 'Splicing', 'Po
     
 
 
+
+## MTGCL memory controls
+
+Extract `data.zip` in the repository root before training. Only load trusted
+datasets, as the original training script reads pickled Python objects.
+
+`--block-size` controls how many anchor rows are compared with all nodes at
+once (default 1024). Reduce it if GPU memory is limited. Each block retains
+the full candidate set. Backpropagation recomputes block scores, trading
+compute for memory. Pairwise work remains quadratic in the number of nodes.
+Input splits, default training settings and parameter names are unchanged.
+Floating-point reductions can differ from the dense implementation.
+
+### Training mask correction
+
+This branch builds three SGCL anchor groups once per fold. The positive
+mask must be a subset of the training mask. Both masks are flattened before
+selecting training positives, training negatives and all remaining nodes.
+For column-shaped positive masks, the old transposed XOR selected row zero
+repeatedly. This changes the objective on the bundled CPDB and PathNet
+pan-cancer splits. For the previous indexing see commit `8c4b1c8`.
+Retrain to apply the correction to predictions.
+
+All 400 bundled splits passed disjointness and coverage checks. Negative
+indices changed on all 50 CPDB pan-cancer and 50 PathNet splits, and on
+none of the STRING or five cancer-specific splits. These checks do not
+establish a change in predictive accuracy.
+
+Run `python -m unittest -v test_sgcl` for node identities, invalid masks,
+and loss and gradient comparisons against a dense reference. The tests
+also exercise checkpointing on PyTorch 1.7.1 with PyG 1.7.2.

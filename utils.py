@@ -82,6 +82,8 @@ def parse_args():
                         default=10,
                         type=int
                         )
+    parser.add_argument('--block-size', type=int, default=1024,
+                        help='MTGCL similarity rows per block (all nodes remain candidates)')
     args = parser.parse_args()
     return args
 
