@@ -140,7 +140,8 @@ for i in range(num):
         cv_path = create_model_dir(num_path, cv_run)
         model = SGL(data, model_used=args.model, input_dim=data.x.shape[1], hidden_dim=args.hidden_dims[0], output_dim=args.hidden_dims[1],
                     drop_p=args.dropout, drop_edge_p=args.dropout_edge,
-                    tau=args.tau, pe1=args.pe1, pe2=args.pe2, pf1=args.pf1, pf2=args.pf2).to(device)
+                    tau=args.tau, pe1=args.pe1, pe2=args.pe2, pf1=args.pf1, pf2=args.pf2,
+                    block_size=args.block_size).to(device)
         optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.decay)
 
         for epoch in range(0, EPOCH):

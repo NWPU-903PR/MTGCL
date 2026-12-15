@@ -45,3 +45,26 @@ The value of “mtf_type” can be ['Silent', 'Missense', 'LOF', 'Splicing', 'Po
     
 
 
+
+## MTGCL memory controls
+
+Extract `data.zip` in the repository root before training. Only load trusted
+datasets, as the original training script reads pickled Python objects.
+
+`--block-size` controls how many anchor rows are compared with all nodes at
+once (default 1024). Reduce it if GPU memory is limited. Each block retains
+the full candidate set. Backpropagation recomputes block scores, trading
+compute for memory. Pairwise work remains quadratic in the number of nodes.
+Input splits, default training settings and parameter names are unchanged.
+Floating-point reductions can differ from the dense implementation.
+
+**Compatibility note.** The original code takes the first coordinate of
+nonzero entries in the XOR of the training mask and transposed positive mask.
+For shapes (N,) and (N, 1) before transposition, the XOR has shape (1, N).
+This selects node 0 repeatedly for the second group. This branch preserves
+that behavior for reproducibility. Changing the indices would change the
+objective and requires separate scientific evaluation.
+
+Run `python -m unittest -v test_sgcl` to compare losses and gradients with a
+dense reference on synthetic inputs, including both positive mask layouts.
+Tests were run with Python 3.10, PyTorch 2.5.1 and PyG 2.6.1.

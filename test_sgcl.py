@@ -1,0 +1,45 @@
+"""Compare optimized SGCL against small dense reference calculations."""
+import unittest
+
+import torch
+import torch.nn.functional as F
+
+from model_SGL import SGL
+
+
+def dense(a, b, train, pos, tau):
+    a, b = F.normalize(a), F.normalize(b)
+    aa, ab = a.mm(a.t()) / tau, a.mm(b.t()) / tau
+    den = aa.exp().sum(1) + ab.exp().sum(1) - aa.diag().exp()
+    losses = []
+    for mask in (pos, train ^ pos.t()):
+        ids = mask.nonzero()[:, 0]
+        within = aa[ids][:, ids]
+        cross = ab[ids][:, ids]
+        score = (within.sum(1) + cross.sum(1) - within.diag()) / (2 * len(ids) - 1)
+        losses.append(den[ids].log() - score)
+    losses.append((den.log() - ab.diag())[~train])
+    return torch.cat(losses)
+
+
+class ContrastiveTest(unittest.TestCase):
+    def test_loss_and_gradients(self):
+        torch.manual_seed(42)
+        train = torch.arange(11) < 7
+        pos = torch.arange(11) < 3
+        for mask in (pos, pos[:, None], torch.zeros_like(train), train):
+            for block in (3, 20):
+                model = SGL(None, 'MTGCL', 4, 4, 4, tau=0.6, block_size=block)
+                a, b = [torch.randn(11, 4, dtype=torch.double, requires_grad=True)
+                        for _ in range(2)]
+                expected = dense(a, b, train, mask, model.tau)
+                actual = model.semi_loss_sgcl(a, b, None, train.numpy(), mask.numpy())
+                self.assertTrue(torch.allclose(actual, expected, atol=1e-10, rtol=1e-10))
+                actual.sum().backward()
+                grads = torch.autograd.grad(expected.sum(), (a, b))
+                for x, ref in zip((a, b), grads):
+                    self.assertTrue(torch.allclose(x.grad, ref, atol=1e-10, rtol=1e-10))
+
+
+if __name__ == '__main__':
+    unittest.main()

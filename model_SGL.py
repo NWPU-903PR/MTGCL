@@ -1,9 +1,8 @@
-import numpy as np
-import pandas as pd
+from inspect import signature
+from torch.utils.checkpoint import checkpoint
 from torch.nn.parameter import Parameter
 import torch
 import torch.nn.functional as F
-import networkx as nx
 from torch_geometric.nn import GCNConv, ChebConv, GATConv
 from torch_geometric.utils import dropout_adj, negative_sampling, remove_self_loops, add_self_loops
 import torch.nn as nn
@@ -11,12 +10,36 @@ import math
 from torch_geometric.typing import Adj, OptTensor, PairTensor
 
 
+# PyTorch 1.7 only provides the reentrant checkpoint implementation.
+_CHECKPOINT_ARGS = ({"use_reentrant": False}
+                    if "use_reentrant" in signature(checkpoint).parameters else {})
+
+
+def _exp_sum(rows, bank, tau):
+    return (rows.mm(bank.t()) / tau).exp().sum(dim=1)
+
+
+def _partition(rows, bank, tau, block_size):
+    # Backward recomputes each block instead of retaining all N x N scores.
+    if len(rows) <= block_size or not torch.is_grad_enabled():
+        if len(rows) <= block_size:
+            return _exp_sum(rows, bank, tau)
+        return torch.cat([_exp_sum(block, bank, tau) for block in rows.split(block_size)])
+    return torch.cat([
+        checkpoint(_exp_sum, block, bank, tau, preserve_rng_state=False, **_CHECKPOINT_ARGS)
+        for block in rows.split(block_size)
+    ])
+
+
 class SGL(torch.nn.Module):
     def __init__(self, data, model_used, input_dim: int, hidden_dim: int, output_dim: int, drop_p: float = 0.5, drop_edge_p: float = 0.5, tau: float = 0.5, pe1: float = 0.5, pe2: float = 0.5,
-                 pf1: float = 0., pf2: float = 0.):
+                 pf1: float = 0., pf2: float = 0., block_size: int = 1024):
 
         super(SGL, self).__init__()
 
+        if block_size < 1:
+            raise ValueError("block_size must be positive")
+        self.block_size = block_size
         self.drop_p = drop_p
         self.drop_edge_p = drop_edge_p
         self.tau = tau
@@ -93,23 +116,22 @@ class SGL(torch.nn.Module):
 
         return pre
     def sgcl_loss(self, data, train_mask, p_train):
-        _, z1 = self.gcn_mlp(data, self.pe1, self.pf1)
+        z1 = self._encode(data, self.pe1, self.pf1)
 
-        _, z2 = self.gcn_mlp(data, self.pe2, self.pf2)
+        z2 = self._encode(data, self.pe2, self.pf2)
         z1 = torch.relu(self.fc3(z1))
         z1 = self.fc4(z1)
 
         z2 = torch.relu(self.fc3(z2))
         z2 = self.fc4(z2)
 
-        l1 = self.semi_loss_sgcl(z1, z2, data, train_mask, p_train)
-        l2 = self.semi_loss_sgcl(z2, z1, data, train_mask, p_train)
+        groups = self._groups(train_mask, p_train, z1.device)
+        z1, z2 = F.normalize(z1), F.normalize(z2)
+        l1 = self._direction(z1, z2, groups)
+        l2 = self._direction(z2, z1, groups)
+        return ((l1 + l2) * 0.5).mean()
 
-        l = (l1 + l2) * 0.5
-        l = l.mean()
-        return l
-    def gcn_mlp(self, data, p_edge, p_features):
-
+    def _encode(self, data, p_edge, p_features, predict=False):
         edge_index, _ = dropout_adj(data.edge_list, p=p_edge,
                                         force_undirected=True,
                                         num_nodes=data.x.shape[0],
@@ -128,11 +150,17 @@ class SGL(torch.nn.Module):
         x7 = x5 + x6
         x8 = F.dropout(x7, p=p_features, training=self.training)
 
+        # Keep the last dropout above to preserve the original RNG stream.
+        if not predict:
+            return x7
         x9 = self.fc2(x8)
         x10 = self.conv3(x8, edge_index)
         pre = x9 + x10
 
         return pre, x7
+
+    def gcn_mlp(self, data, p_edge, p_features):
+        return self._encode(data, p_edge, p_features, predict=True)
 
     def mlp(self,  data, p_edge, p_features):
 
@@ -175,28 +203,36 @@ class SGL(torch.nn.Module):
         return torch.mm(z1, z2.t())
 
     def semi_loss_sgcl(self, z1, z2, data, train_mask, p_train):
-        f = lambda x: torch.exp(x / self.tau)
-        ff = lambda x: x / self.tau
-        p_train_index = torch.nonzero(torch.FloatTensor(p_train))[:, 0]
-        f_train_index = torch.nonzero(torch.FloatTensor(np.logical_xor(train_mask, p_train.T)))[:, 0]
-        rall_train_index = torch.nonzero(~torch.FloatTensor(train_mask).to(bool))[:, 0]
+        groups = self._groups(train_mask, p_train, z1.device)
+        return self._direction(F.normalize(z1), F.normalize(z2), groups)
 
-        a = self.sim(z1[p_train_index], z2[p_train_index])
-        b = self.sim(z1[p_train_index], z1[p_train_index])
+    @staticmethod
+    def _groups(train_mask, p_train, device):
+        train = torch.as_tensor(train_mask, dtype=torch.bool, device=device)
+        pos = torch.as_tensor(p_train, dtype=torch.bool, device=device)
+        # Preserve the published first-coordinate indexing even for (N, 1)
+        # positives: the transposed XOR is (1, N) and repeats row zero.
+        transposed = pos.t() if pos.dim() == 2 else pos
+        return tuple(mask.nonzero()[:, 0] for mask in (pos, train ^ transposed, ~train))
 
-        c = self.sim(z1[f_train_index], z2[f_train_index])
-        d = self.sim(z1[f_train_index], z1[f_train_index])
-
-        p_smi = 1 / (2 * len(p_train_index) - 1) * (ff(a).sum(1) + ff(b).sum(1)- ff(b).diag()) \
-                - torch.log(f(self.sim(z1[p_train_index], z1)).sum(1) + f(self.sim(z1[p_train_index], z2)).sum(1) - f(b).diag())
-
-        f_smi = 1 / (2 * len(f_train_index) - 1) * (ff(c).sum(1) + ff(d).sum(1) - ff(d).diag())\
-                - torch.log(f(self.sim(z1[f_train_index], z1)).sum(1) + f(self.sim(z1[f_train_index], z2)).sum(1) - f(d).diag())
-
-        npf_smi = f(self.sim(z1[rall_train_index], z2[rall_train_index])).diag()
-        npf_smi_1 = f(self.sim(z1[rall_train_index], z2)).sum(1) + f(self.sim(z1[rall_train_index], z1)).sum(1) - f(
-            self.sim(z1[rall_train_index], z1[rall_train_index])).diag()
-        return -(torch.cat((torch.cat((p_smi, f_smi), 0), torch.log(npf_smi / npf_smi_1)), 0))
+    def _direction(self, anchor, other, groups):
+        # Old whole-model checkpoints do not have block_size.
+        size = getattr(self, 'block_size', 1024)
+        same = (anchor * anchor).sum(1) / self.tau
+        denom = (_partition(anchor, anchor, self.tau, size)
+                 + _partition(anchor, other, self.tau, size) - same.exp())
+        losses = []
+        for idx in groups[:2]:
+            if idx.numel():
+                # Sum dot products via the class sum, excluding only the anchor.
+                rows = anchor[idx]
+                total = rows.sum(0) + other[idx].sum(0)
+                score = ((rows * total).sum(1) / self.tau - same[idx]) / (2 * len(idx) - 1)
+                losses.append(denom[idx].log() - score)
+        idx = groups[2]
+        paired = (anchor[idx] * other[idx]).sum(1) / self.tau
+        losses.append(denom[idx].log() - paired)
+        return torch.cat(losses)
 
     def MTGCN(self,  data, p_edge, p_features, pb, E):
 
