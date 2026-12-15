@@ -12,8 +12,9 @@ def dense(a, b, train, pos, tau):
     aa, ab = a.mm(a.t()) / tau, a.mm(b.t()) / tau
     den = aa.exp().sum(1) + ab.exp().sum(1) - aa.diag().exp()
     losses = []
-    for mask in (pos, train ^ pos.t()):
-        ids = mask.nonzero()[:, 0]
+    pos = pos.flatten()
+    for mask in (pos, train & ~pos):
+        ids = torch.where(mask)[0]
         within = aa[ids][:, ids]
         cross = ab[ids][:, ids]
         score = (within.sum(1) + cross.sum(1) - within.diag()) / (2 * len(ids) - 1)
@@ -23,11 +24,24 @@ def dense(a, b, train, pos, tau):
 
 
 class ContrastiveTest(unittest.TestCase):
+    def test_node_ids(self):
+        train = torch.tensor([0, 1, 1, 1, 0, 1, 1, 0])
+        pos = torch.tensor([0, 1, 0, 0, 0, 1, 0, 0])
+        for t in (train, train[:, None], train[None, :]):
+            for p in (pos, pos[:, None], pos[None, :]):
+                groups = SGL.prepare_groups(t, p, 8, 'cpu')
+                self.assertEqual([x.tolist() for x in groups], [[1, 5], [2, 3, 6], [0, 4, 7]])
+
+    def test_invalid_masks(self):
+        for pos in ([1, 1], [1], [[1, 0], [0, 0]]):
+            with self.assertRaises(ValueError):
+                SGL.prepare_groups([1, 0], pos, 2, 'cpu')
+
     def test_loss_and_gradients(self):
         torch.manual_seed(42)
         train = torch.arange(11) < 7
         pos = torch.arange(11) < 3
-        for mask in (pos, pos[:, None], torch.zeros_like(train), train):
+        for mask in (pos, pos[:, None], pos[None, :], torch.zeros_like(train), train):
             for block in (3, 20):
                 model = SGL(None, 'MTGCL', 4, 4, 4, tau=0.6, block_size=block)
                 a, b = [torch.randn(11, 4, dtype=torch.double, requires_grad=True)

@@ -1,3 +1,4 @@
+from functools import partial
 from inspect import signature
 from torch.utils.checkpoint import checkpoint
 from torch.nn.parameter import Parameter
@@ -26,7 +27,7 @@ def _partition(rows, bank, tau, block_size):
             return _exp_sum(rows, bank, tau)
         return torch.cat([_exp_sum(block, bank, tau) for block in rows.split(block_size)])
     return torch.cat([
-        checkpoint(_exp_sum, block, bank, tau, preserve_rng_state=False, **_CHECKPOINT_ARGS)
+        checkpoint(partial(_exp_sum, tau=tau), block, bank, preserve_rng_state=False, **_CHECKPOINT_ARGS)
         for block in rows.split(block_size)
     ])
 
@@ -115,7 +116,7 @@ class SGL(torch.nn.Module):
             pre, _ = self.gcn(data, self.drop_edge_p, self.drop_p)
 
         return pre
-    def sgcl_loss(self, data, train_mask, p_train):
+    def sgcl_loss(self, data, train_mask, p_train, groups=None):
         z1 = self._encode(data, self.pe1, self.pf1)
 
         z2 = self._encode(data, self.pe2, self.pf2)
@@ -125,7 +126,8 @@ class SGL(torch.nn.Module):
         z2 = torch.relu(self.fc3(z2))
         z2 = self.fc4(z2)
 
-        groups = self._groups(train_mask, p_train, z1.device)
+        if groups is None:
+            groups = self.prepare_groups(train_mask, p_train, z1.size(0), z1.device)
         z1, z2 = F.normalize(z1), F.normalize(z2)
         l1 = self._direction(z1, z2, groups)
         l2 = self._direction(z2, z1, groups)
@@ -203,17 +205,23 @@ class SGL(torch.nn.Module):
         return torch.mm(z1, z2.t())
 
     def semi_loss_sgcl(self, z1, z2, data, train_mask, p_train):
-        groups = self._groups(train_mask, p_train, z1.device)
+        groups = self.prepare_groups(train_mask, p_train, z1.size(0), z1.device)
         return self._direction(F.normalize(z1), F.normalize(z2), groups)
 
     @staticmethod
-    def _groups(train_mask, p_train, device):
-        train = torch.as_tensor(train_mask, dtype=torch.bool, device=device)
-        pos = torch.as_tensor(p_train, dtype=torch.bool, device=device)
-        # Preserve the published first-coordinate indexing even for (N, 1)
-        # positives: the transposed XOR is (1, N) and repeats row zero.
-        transposed = pos.t() if pos.dim() == 2 else pos
-        return tuple(mask.nonzero()[:, 0] for mask in (pos, train ^ transposed, ~train))
+    def prepare_groups(train_mask, p_train, num_nodes, device):
+        """Build disjoint anchor groups once per fold, independent of mask layout."""
+        def vector(values):
+            mask = torch.as_tensor(values, dtype=torch.bool, device=device)
+            if mask.numel() != num_nodes or mask.dim() not in (1, 2) or (
+                    mask.dim() == 2 and 1 not in mask.shape):
+                raise ValueError("Expected one mask value per node in a vector")
+            return mask.reshape(-1)
+
+        train, pos = vector(train_mask), vector(p_train)
+        if (pos & ~train).any():
+            raise ValueError("Positive training nodes must belong to the training mask")
+        return tuple(torch.where(mask)[0] for mask in (pos, train & ~pos, ~train))
 
     def _direction(self, anchor, other, groups):
         # Old whole-model checkpoints do not have block_size.

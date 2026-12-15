@@ -12,7 +12,7 @@ import os
 from utils import parse_args, create_train_dir, create_model_dir, write_hyper_params
 from torch_geometric.utils import dropout_adj, dropout_adj, negative_sampling, remove_self_loops, add_self_loops
 
-def train(data, train_mask, p_train, used_model):
+def train(data, train_mask, p_train, used_model, groups=None):
 
     model.train()
     optimizer.zero_grad()
@@ -21,7 +21,7 @@ def train(data, train_mask, p_train, used_model):
         pre = model(data)
         output = pre[train_mask]
         Y = data.y[train_mask]
-        gcl = model.sgcl_loss(data, train_mask, p_train)
+        gcl = model.sgcl_loss(data, train_mask, p_train, groups=groups)
         loss = F.binary_cross_entropy_with_logits(output, Y)
         loss = loss + args.λ * gcl
     elif used_model == 'EMOGI':
@@ -144,9 +144,14 @@ for i in range(num):
                     block_size=args.block_size).to(device)
         optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.decay)
 
+        groups = None
+        if args.model == 'MTGCL':
+            tr_mask = torch.as_tensor(tr_mask, dtype=torch.bool, device=device).reshape(-1)
+            groups = model.prepare_groups(tr_mask, p_train, data.x.size(0), device)
+
         for epoch in range(0, EPOCH):
             print(epoch)
-            train(data, tr_mask, p_train, args.model)
+            train(data, tr_mask, p_train, args.model, groups)
 
         torch.save(model, cv_path + 'model' + '_' + str(cv_run) + '.pkl')
         auc, aupr, x = test(data, te_mask, args.model)
